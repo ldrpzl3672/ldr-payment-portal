@@ -24,6 +24,77 @@ function dashboard() {
     parent.append(item);
   }
 
+  const review = byId('review');
+  const sendAll = byId('sendAll');
+  const progress = byId('progress');
+  const results = byId('results');
+  let batch = [];
+
+  review.onclick = async () => {
+    review.disabled = true;
+    sendAll.hidden = true;
+    byId('batch').hidden = true;
+    results.replaceChildren();
+    progress.textContent = 'Checking open invoices across all dates…';
+    try {
+      const customers = await api('/api/statements');
+      batch = customers.map(customer => {
+        const row = document.createElement('div');
+        const outcome = document.createElement('strong');
+        row.append((customer.name || customer.id) + ' · ' + customer.count + ' open · ', outcome);
+        outcome.textContent = 'Ready';
+        results.append(row);
+        return { id: customer.id, outcome };
+      });
+      progress.textContent = batch.length ? 'One PDF statement per customer. Keep this page open during sending.' : 'No open invoices.';
+      sendAll.textContent = 'Email ' + batch.length + ' statements';
+      sendAll.hidden = byId('batch').hidden = !batch.length;
+    } catch (error) {
+      progress.textContent = error.message;
+    } finally {
+      review.disabled = false;
+    }
+  };
+
+  sendAll.onclick = () => navigator.locks.request('open-statements', { ifAvailable: true }, async lock => {
+    if (!lock) {
+      progress.textContent = 'Another tab is sending statements.';
+      return;
+    }
+    if (review.disabled || sendAll.hidden) return;
+    review.disabled = sendAll.hidden = true;
+    byId('batch').open = true;
+    let sent = 0;
+    let checked = 0;
+    const day = new Date().toLocaleDateString('en-US', { timeZone: 'America/Chicago' });
+    for (const { id, outcome } of batch) {
+      progress.textContent = 'Processing ' + (checked + 1) + ' of ' + batch.length;
+      try {
+        const key = 'statement:' + id;
+        if (localStorage.getItem(key) === day) {
+          outcome.textContent = 'Already attempted today in this browser — check Zoho';
+          checked++;
+          continue;
+        }
+        localStorage.setItem(key, day);
+        const data = await api('/api/statements/' + id, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+        });
+        outcome.textContent = data.result;
+        if (data.sent) sent++;
+        else localStorage.removeItem(key);
+        checked++;
+      } catch {
+        outcome.textContent = 'Unconfirmed — check Zoho before retrying';
+        break;
+      }
+      await new Promise(resolve => setTimeout(resolve, 2000));
+    }
+    progress.textContent = sent + ' sent, ' + (checked - sent) + ' skipped. ' +
+      (checked < batch.length ? 'Stopped. Check Zoho and review results before sending again.' : 'Complete.');
+    review.disabled = false;
+  });
+
   async function search(q, page) {
     const current = ++revision;
     selection = undefined;
@@ -143,6 +214,12 @@ export const files = {
 </head>
 <body><main>
 <h1>Lester Digital Admin Dashboard</h1>
+<section aria-label="Statements">
+<button id="review">Review open statements</button>
+<button id="sendAll" hidden></button>
+<p id="progress" role="status"></p>
+<details id="batch" hidden><summary>Customers and results</summary><div id="results"></div></details>
+</section>
 <form id="search">
 <label for="query">Customer name</label>
 <input id="query" required minlength="2" maxlength="100" autocomplete="off">

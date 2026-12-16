@@ -1,3 +1,4 @@
+import { collectStatements, statementPdf } from './statements.mjs';
 import { PDFDocument, StandardFonts, PDFName, PDFString, rgb } from 'pdf-lib';
 
 const portal = 'https://ldrpzl3672.github.io/ldr-payment-portal/';
@@ -60,9 +61,9 @@ async function zoho(env, path, query = {}, options = {}) {
     headers: {
       Authorization: 'Zoho-oauthtoken ' + await token(env),
       Accept: options.pdf ? 'application/pdf' : 'application/json',
-      ...(options.body && { 'Content-Type': 'application/json' }),
+      ...(options.body && !(options.body instanceof FormData) && { 'Content-Type': 'application/json' }),
     },
-    body: options.body && JSON.stringify(options.body),
+    body: options.body instanceof FormData ? options.body : options.body && JSON.stringify(options.body),
   });
   if (response.status === 404) throw new RequestError(404, 'Zoho record not found.');
   if (!response.ok) throw new RequestError(502, options.body
@@ -137,6 +138,35 @@ export default {
       if (request.method === 'GET' && files[url.pathname] && Object.hasOwn(files, url.pathname)) {
         const [type, body] = files[url.pathname];
         return new Response(body, { headers: { ...headers, 'Content-Type': type } });
+      }
+      const read = (path, query) => zoho(env, path, query);
+      if (request.method === 'GET' && url.pathname === '/api/statements') {
+        const groups = await collectStatements(read);
+        return json(groups.map(({ id, name, rows }) => ({ id, name, count: rows.length })));
+      }
+      const statement = url.pathname.match(/^\/api\/statements\/(\d{1,30})$/);
+      if (statement && request.method === 'POST') {
+        if (request.headers.get('Origin') !== url.origin ||
+            request.headers.get('Content-Type') !== 'application/json') {
+          return json({ error: 'Use the dashboard to send statements.' }, 403);
+        }
+        const id = statement[1];
+        const { contact } = await read('contacts/' + id);
+        if (String(contact.contact_id) !== id || contact.contact_type !== 'customer' ||
+            !validEmail(contact.email) || /[,;]/.test(contact.email)) {
+          return json({ result: 'Skipped — check customer email' });
+        }
+        const [group] = await collectStatements(read, id);
+        if (!group) return json({ result: 'Skipped — no open invoices' });
+        const form = new FormData();
+        form.set('JSONString', JSON.stringify({
+          to_mail_ids: [contact.email],
+          subject: 'Lester Digital | Open invoice statement',
+          body: 'Your statement is attached. It lists all open invoices and the balance remaining on each. Thank you for your business.',
+        }));
+        form.set('attachments', new Blob([await statementPdf(group)], { type: 'application/pdf' }), 'Open-Invoices.pdf');
+        await zoho(env, 'contacts/' + id + '/email', { send_customer_statement: false }, { body: form });
+        return json({ result: 'Sent', sent: true });
       }
       if (request.method === 'GET' && url.pathname === '/api/customers') {
         const q = url.searchParams.get('q')?.trim() || '';

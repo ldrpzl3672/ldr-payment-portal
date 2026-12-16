@@ -78,3 +78,49 @@ test('Access, search, invoice ownership, linked PDF, and email boundaries', asyn
   assert.match(sent.body, /Hello &lt;customer&gt;/);
   assert.match(sent.body, /token=opaque-example/);
 });
+
+test('statements isolate customers, paginate, recheck balances and send one PDF', async t => {
+  const origin = 'https://example.com';
+  const env = { ACCESS_AUD: 'app', ADMIN_EMAIL: 'admin@example.com' };
+  const ctx = { access: { aud: 'app', getIdentity: async () => ({ email: env.ADMIN_EMAIL }) } };
+  const invoice = { customer_id:'10', customer_name:'Test', invoice_id:'1', date:'1998-01-01',
+    invoice_number:'Old', balance:15.24, status:'partially_paid', currency_code:'USD' };
+  let emails = 0;
+  let pdf;
+  t.mock.method(globalThis, 'fetch', async (input, options) => {
+    const url = new URL(input);
+    const ok = data => Response.json({ code:0, ...data });
+    if (url.hostname === 'accounts.zoho.com') return ok({ access_token:'sample' });
+    if (url.pathname.endsWith('/invoices')) {
+      const id = url.searchParams.get('customer_id');
+      if (id === '11') return ok({ invoices:[] });
+      if (!id && url.searchParams.get('page') === '1') return ok({
+        invoices:[invoice, {...invoice, invoice_id:'2', status:'paid'}, {...invoice, invoice_id:'3', balance:0},
+          {...invoice, invoice_id:'4', status:'draft'}], page_context:{has_more_page:true},
+      });
+      return ok({ invoices: id ? [invoice] : [invoice, {...invoice, customer_id:'11', invoice_id:'5'}] });
+    }
+    if (options.method === 'POST') {
+      emails++;
+      assert.equal(url.pathname, '/books/v3/contacts/10/email');
+      assert.equal(url.searchParams.get('send_customer_statement'), 'false');
+      assert.deepEqual(JSON.parse(options.body.get('JSONString')).to_mail_ids,['test@example.com']);
+      pdf = await options.body.get('attachments').arrayBuffer();
+      return ok({});
+    }
+    const id = url.pathname.split('/').pop();
+    return ok({ contact:{ contact_id:id, contact_type:'customer', email:id==='12'?'':'test@example.com' } });
+  });
+  const call = async (id='') => {
+    const request = new Request(origin + '/api/statements' + id, id ? {
+      method:'POST', headers:{Origin:origin,'Content-Type':'application/json'}, body:'{}',
+    } : {});
+    return (await worker.fetch(request,env,ctx)).json();
+  };
+  assert.deepEqual((await call()).map(x=>[x.id,x.count]),[['10',1],['11',1]]);
+  assert.match((await call('/11')).result,/no open/);
+  assert.match((await call('/12')).result,/email/);
+  assert.equal((await call('/10')).sent,true);
+  assert.equal(emails,1);
+  assert.equal((await PDFDocument.load(pdf)).getPageCount(),1);
+});
